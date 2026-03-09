@@ -463,7 +463,7 @@ class PolymarketDataSource:
             params = {
                 "active": "true",
                 "closed": "false",
-                "limit": min(limit * 2, 100)  # 获取更多数据以便排序和筛选
+                "limit": min(limit * 2, 500)  # 获取更多数据以便排序和筛选
             }
             
             # 尝试添加排序参数（如果API支持）
@@ -1183,11 +1183,19 @@ class PolymarketDataSource:
                         if not slug or slug.isdigit():
                             slug = None
                     
+                    # 提取新增的交易字段
+                    condition_id = market.get('condition_id')
+                    yes_token_id = market.get('yes_token_id')
+                    no_token_id = market.get('no_token_id')
+                    accepting_orders = market.get('accepting_orders', True)
+                    tokens_data = market.get('tokens_data')
+                    
                     cur.execute("""
                         INSERT INTO qd_polymarket_markets
                         (market_id, question, category, current_probability, volume_24h,
-                         liquidity, end_date_iso, status, outcome_tokens, slug, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                         liquidity, end_date_iso, status, outcome_tokens, slug, 
+                         condition_id, yes_token_id, no_token_id, accepting_orders, tokens_data, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
                         ON CONFLICT (market_id) DO UPDATE SET
                             question = EXCLUDED.question,
                             category = EXCLUDED.category,
@@ -1198,6 +1206,11 @@ class PolymarketDataSource:
                             status = EXCLUDED.status,
                             outcome_tokens = EXCLUDED.outcome_tokens,
                             slug = EXCLUDED.slug,
+                            condition_id = EXCLUDED.condition_id,
+                            yes_token_id = EXCLUDED.yes_token_id,
+                            no_token_id = EXCLUDED.no_token_id,
+                            accepting_orders = EXCLUDED.accepting_orders,
+                            tokens_data = EXCLUDED.tokens_data,
                             updated_at = NOW()
                     """, (
                         market.get('market_id'),
@@ -1209,7 +1222,12 @@ class PolymarketDataSource:
                         market.get('end_date_iso'),
                         market.get('status', 'active'),
                         json.dumps(market.get('outcome_tokens', {})),
-                        slug
+                        slug,
+                        condition_id,
+                        yes_token_id,
+                        no_token_id,
+                        accepting_orders,
+                        json.dumps(tokens_data) if tokens_data else None
                     ))
                 db.commit()
                 cur.close()
