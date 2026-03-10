@@ -19,6 +19,13 @@ from datetime import datetime
 #   7-10: 严格 - 只要最好的机会，数量较少
 # ============================================================================
 FILTER_LEVEL = 4  # 默认中等筛选
+
+# ============================================================================
+# USE_COPY_TRADING: 是否优先选择顶级用户也在交易的市场
+#   True:  优先选择有顶级用户交易的市场（高置信度，推荐）
+#   False: 只按 AI 评分选择市场
+# ============================================================================
+USE_COPY_TRADING = True  # 默认启用跟单信号
 # ============================================================================
 
 # 添加项目路径
@@ -280,13 +287,14 @@ def get_filter_params(level):
     return params_map[level]
 
 
-def get_best_opportunities(max_count=3, filter_level=5):
+def get_best_opportunities(max_count=3, filter_level=5, use_copy_trading=True):
     """
     从数据库获取最佳可交易机会（返回前N个）
     
     Args:
         max_count: 最多返回多少个机会
         filter_level: 筛选严格程度（1-10）
+        use_copy_trading: 是否优先选择顶级用户也在交易的市场（高置信度）
     """
     # 获取筛选参数
     params = get_filter_params(filter_level)
@@ -303,6 +311,8 @@ def get_best_opportunities(max_count=3, filter_level=5):
     print(f"   筛选级别: {filter_level}/10 ({level_desc})")
     print(f"   评分≥{min_score}, 置信度≥{min_confidence}%, 流动性≥${min_liquidity:,}, 交易量≥${min_volume:,}")
     print(f"   价格范围: ${min_price:.2f} - ${max_price:.2f}")
+    if use_copy_trading:
+        print(f"   🎯 优先选择: 顶级用户也在交易的市场（高置信度机会）")
     
     # 获取已交易过的市场
     print("检查交易历史...")
@@ -315,60 +325,173 @@ def get_best_opportunities(max_count=3, filter_level=5):
     with get_db_connection() as conn:
         cursor = conn.cursor()
         
-        # 修改后的查询：按综合评分排序，优先返回最佳机会
-        query = """
-            SELECT DISTINCT ON (a.market_id)
-                a.market_id,
-                a.recommendation,
-                a.opportunity_score,
-                a.confidence_score,
-                a.ai_predicted_probability,
-                a.market_probability,
-                a.divergence,
-                a.reasoning,
-                m.question,
-                m.category,
-                m.volume_24h,
-                m.liquidity,
-                m.slug,
-                m.condition_id,
-                m.yes_token_id,
-                m.no_token_id,
-                m.accepting_orders,
-                m.tokens_data,
-                m.outcome_tokens
-            FROM qd_polymarket_ai_analysis a
-            INNER JOIN qd_polymarket_markets m ON a.market_id = m.market_id
-            WHERE a.opportunity_score >= %s
-              AND a.confidence_score >= %s
-              AND m.liquidity >= %s
-              AND m.volume_24h >= %s
-              AND m.status = 'active'
-              AND (m.end_date_iso IS NULL OR m.end_date_iso > NOW())
-            ORDER BY a.market_id,
-                     a.created_at DESC
-        """
+        if use_copy_trading:
+            # 查询6: 高分 AI 推荐 + 顶级用户也在交易的市场（高置信度机会）
+            query = """
+                WITH top_user_markets AS (
+                    -- 获取顶级用户最近24小时交易的市场
+                    SELECT DISTINCT
+                        a.market_id,
+                        COUNT(DISTINCT a.user_address) as top_users_count,
+                        STRING_AGG(DISTINCT u.rank::text, ', ' ORDER BY u.rank::text) as user_ranks,
+                        STRING_AGG(DISTINCT a.outcome, ', ') as user_outcomes
+                    FROM qd_polymarket_user_activities a
+                    LEFT JOIN qd_polymarket_top_users u ON u.user_address = a.user_address
+                        AND DATE(u.created_at) = CURRENT_DATE
+                        AND u.rank <= 20
+                    WHERE a.timestamp > NOW() - INTERVAL '24 hours'
+                    GROUP BY a.market_id
+                    HAVING COUNT(DISTINCT a.user_address) > 0
+                )
+                SELECT DISTINCT ON (a.market_id)
+                    a.market_id,
+                    a.recommendation,
+                    a.opportunity_score,
+                    a.confidence_score,
+                    a.ai_predicted_probability,
+                    a.market_probability,
+                    a.divergence,
+                    a.reasoning,
+                    m.question,
+                    m.category,
+                    m.volume_24h,
+                    m.liquidity,
+                    m.slug,
+                    m.condition_id,
+                    m.yes_token_id,
+                    m.no_token_id,
+                    m.accepting_orders,
+                    m.tokens_data,
+                    m.outcome_tokens,
+                    COALESCE(tum.top_users_count, 0) as top_users_count,
+                    tum.user_ranks,
+                    tum.user_outcomes
+                FROM qd_polymarket_ai_analysis a
+                INNER JOIN qd_polymarket_markets m ON a.market_id = m.market_id
+                LEFT JOIN top_user_markets tum ON tum.market_id = a.market_id
+                WHERE a.recommendation IN ('YES', 'NO')
+                  AND a.opportunity_score >= %s
+                  AND a.confidence_score >= %s
+                  AND m.liquidity >= %s
+                  AND m.volume_24h >= %s
+                  AND m.status = 'active'
+                  AND (m.end_date_iso IS NULL OR m.end_date_iso > NOW())
+                  AND a.created_at > NOW() - INTERVAL '24 hours'
+                ORDER BY a.market_id,
+                         COALESCE(tum.top_users_count, 0) DESC,  -- 优先顶级用户交易的市场
+                         a.opportunity_score DESC,
+                         a.created_at DESC
+            """
+        else:
+            # 原始查询：只按 AI 评分排序
+            query = """
+                SELECT DISTINCT ON (a.market_id)
+                    a.market_id,
+                    a.recommendation,
+                    a.opportunity_score,
+                    a.confidence_score,
+                    a.ai_predicted_probability,
+                    a.market_probability,
+                    a.divergence,
+                    a.reasoning,
+                    m.question,
+                    m.category,
+                    m.volume_24h,
+                    m.liquidity,
+                    m.slug,
+                    m.condition_id,
+                    m.yes_token_id,
+                    m.no_token_id,
+                    m.accepting_orders,
+                    m.tokens_data,
+                    m.outcome_tokens,
+                    0 as top_users_count,
+                    NULL as user_ranks,
+                    NULL as user_outcomes
+                FROM qd_polymarket_ai_analysis a
+                INNER JOIN qd_polymarket_markets m ON a.market_id = m.market_id
+                WHERE a.opportunity_score >= %s
+                  AND a.confidence_score >= %s
+                  AND m.liquidity >= %s
+                  AND m.volume_24h >= %s
+                  AND m.status = 'active'
+                  AND (m.end_date_iso IS NULL OR m.end_date_iso > NOW())
+                ORDER BY a.market_id,
+                         a.created_at DESC
+            """
         
         cursor.execute(query, (min_score, min_confidence, min_liquidity, min_volume))
         all_candidates = cursor.fetchall()
         
-        # 按综合评分排序：评分 * 交易量权重
-        # 这样既考虑AI评分，也考虑市场活跃度
-        candidates = sorted(
-            all_candidates,
-            key=lambda x: (
-                float(x['opportunity_score']) * 0.7 +  # 70%权重给AI评分
-                (float(x['volume_24h']) / 100000) * 0.3  # 30%权重给交易量
-            ),
-            reverse=True
-        )
+        # 按综合评分排序：
+        # 优先级：
+        # 1. 有顶级用户交易 + AI 推荐方向一致（最高优先级）
+        # 2. 有顶级用户交易（次优先级）
+        # 3. AI 评分高（基础优先级）
+        if use_copy_trading:
+            def calculate_priority(x):
+                top_users_count = int(x.get('top_users_count', 0))
+                ai_score = float(x['opportunity_score'])
+                volume_weight = float(x['volume_24h']) / 100000
+                
+                # 检查 AI 推荐方向是否与顶级用户一致
+                recommendation = x['recommendation']
+                user_outcomes = x.get('user_outcomes', '')
+                direction_match = recommendation in user_outcomes if user_outcomes else False
+                
+                # 计算综合得分
+                if top_users_count > 0:
+                    if direction_match:
+                        # 最高优先级：有跟单 + 方向一致
+                        # 基础分 1000 + 用户数量权重 + AI评分
+                        return 1000 + (top_users_count * 50) + (ai_score * 0.7) + (volume_weight * 0.3)
+                    else:
+                        # 次优先级：有跟单但方向不一致或未知
+                        # 基础分 500 + 用户数量权重 + AI评分
+                        return 500 + (top_users_count * 30) + (ai_score * 0.7) + (volume_weight * 0.3)
+                else:
+                    # 基础优先级：只有 AI 推荐
+                    return (ai_score * 0.7) + (volume_weight * 0.3)
+            
+            candidates = sorted(all_candidates, key=calculate_priority, reverse=True)
+        else:
+            candidates = sorted(
+                all_candidates,
+                key=lambda x: (
+                    float(x['opportunity_score']) * 0.7 +     # 70%权重给AI评分
+                    (float(x['volume_24h']) / 100000) * 0.3   # 30%权重给交易量
+                ),
+                reverse=True
+            )
         
         if not candidates:
             print("❌ 数据库中没有找到符合条件的机会")
             print("💡 提示: 运行 run_once_polymarket_worker.py 收集更多数据")
             return []
         
-        print(f"找到 {len(candidates)} 个预筛选的候选机会，将遍历直到找到 {max_count} 个可交易机会...\n")
+        # 统计顶级用户交易的市场数量
+        if use_copy_trading:
+            top_user_markets = [c for c in candidates if c.get('top_users_count', 0) > 0]
+            direction_match_markets = []
+            
+            for c in top_user_markets:
+                recommendation = c['recommendation']
+                user_outcomes = c.get('user_outcomes', '')
+                if recommendation in user_outcomes:
+                    direction_match_markets.append(c)
+            
+            if direction_match_markets:
+                print(f"找到 {len(candidates)} 个预筛选的候选机会")
+                print(f"  其中 {len(direction_match_markets)} 个有顶级用户交易且方向一致 ⭐")
+                print(f"  其中 {len(top_user_markets) - len(direction_match_markets)} 个有顶级用户交易但方向不一致")
+            elif top_user_markets:
+                print(f"找到 {len(candidates)} 个预筛选的候选机会，其中 {len(top_user_markets)} 个有顶级用户交易")
+            else:
+                print(f"找到 {len(candidates)} 个预筛选的候选机会（无顶级用户交易数据）")
+        else:
+            print(f"找到 {len(candidates)} 个预筛选的候选机会")
+        
+        print(f"将遍历直到找到 {max_count} 个可交易机会...\n")
     
     # 验证每个候选市场的价格，收集可交易的机会
     valid_opportunities = []
@@ -402,6 +525,18 @@ def get_best_opportunities(max_count=3, filter_level=5):
         print(f"[{checked_count}/{len(candidates)}] {question[:50]}...")
         print(f"  评分: {candidate['opportunity_score']:.0f} | 置信度: {candidate['confidence_score']:.0f}%")
         print(f"  推荐: {recommendation} | 流动性: ${candidate['liquidity']:,.0f}")
+        
+        # 显示顶级用户交易信息
+        top_users_count = candidate.get('top_users_count', 0)
+        if top_users_count > 0:
+            user_ranks = candidate.get('user_ranks', '')
+            user_outcomes = candidate.get('user_outcomes', '')
+            
+            # 检查方向是否一致
+            direction_match = recommendation in user_outcomes if user_outcomes else False
+            match_indicator = "⭐ 方向一致" if direction_match else "方向不同"
+            
+            print(f"  🎯 顶级用户: {top_users_count} 人交易 (排名: {user_ranks}, 方向: {user_outcomes}) {match_indicator}")
         
         # 调试：检查reasoning字段
         reasoning = candidate.get('reasoning', '')
@@ -542,7 +677,10 @@ def get_best_opportunities(max_count=3, filter_level=5):
                 'token_id': token_id,
                 'buy_price': buy_price,
                 'condition_id': condition_id,
-                'polymarket_url': polymarket_url
+                'polymarket_url': polymarket_url,
+                'top_users_count': candidate.get('top_users_count', 0),
+                'user_ranks': candidate.get('user_ranks', ''),
+                'user_outcomes': candidate.get('user_outcomes', '')
             })
             
         except json.JSONDecodeError:
@@ -728,9 +866,13 @@ def main():
     #     print("   请先充值到钱包")
     #     return
     
-    # 2. 获取最佳机会（使用全局配置的筛选级别）
+    # 2. 获取最佳机会（使用全局配置的筛选级别和跟单设置）
     print("=" * 80)
-    opportunities = get_best_opportunities(max_count=3, filter_level=FILTER_LEVEL)
+    opportunities = get_best_opportunities(
+        max_count=3, 
+        filter_level=FILTER_LEVEL,
+        use_copy_trading=USE_COPY_TRADING
+    )
     
     if not opportunities:
         print("\n💡 建议:")
@@ -745,13 +887,30 @@ def main():
     print("=" * 80)
     
     for i, opp in enumerate(opportunities, 1):
-        print(f"\n机会 #{i}:")
+        # 检查方向是否一致
+        direction_match = False
+        if opp.get('top_users_count', 0) > 0:
+            user_outcomes = opp.get('user_outcomes', '')
+            direction_match = opp['recommendation'] in user_outcomes if user_outcomes else False
+        
+        match_indicator = " ⭐" if direction_match else ""
+        
+        print(f"\n机会 #{i}{match_indicator}:")
         print(f"  问题: {opp['question'][:60]}")
         print(f"  推荐: {opp['recommendation']}")
         print(f"  评分: {opp['opportunity_score']:.0f}/100")
         print(f"  置信度: {opp['confidence_score']:.0f}%")
         print(f"  价格: ${opp['buy_price']:.4f}")
         print(f"  流动性: ${opp['liquidity']:,.0f}")
+        
+        # 显示顶级用户交易信息
+        if opp.get('top_users_count', 0) > 0:
+            print(f"  🎯 顶级用户: {opp['top_users_count']} 人交易")
+            print(f"     排名: {opp.get('user_ranks', 'N/A')}")
+            print(f"     方向: {opp.get('user_outcomes', 'N/A')}")
+            if direction_match:
+                print(f"     ⭐ AI 推荐方向与顶级用户一致（高置信度）")
+        
         # 显示AI理由的前150个字符作为预览
         reasoning_preview = opp['reasoning'][:150] + "..." if len(opp['reasoning']) > 150 else opp['reasoning']
         print(f"  AI理由: {reasoning_preview}")
@@ -814,6 +973,22 @@ def main():
         print(f"   流动性: ${opportunity['liquidity']:,.0f}")
         print(f"   24h交易量: ${opportunity['volume_24h']:,.0f}")
         print(f"   当前价格: ${opportunity['buy_price']:.4f}")
+        
+        # 显示顶级用户交易信息
+        if opportunity.get('top_users_count', 0) > 0:
+            user_outcomes = opportunity.get('user_outcomes', '')
+            direction_match = opportunity['recommendation'] in user_outcomes if user_outcomes else False
+            
+            print(f"\n🎯 顶级用户跟单信号:")
+            print(f"   交易人数: {opportunity['top_users_count']} 位顶级用户")
+            print(f"   用户排名: {opportunity.get('user_ranks', 'N/A')}")
+            print(f"   交易方向: {opportunity.get('user_outcomes', 'N/A')}")
+            
+            if direction_match:
+                print(f"   ⭐ AI 推荐方向与顶级用户一致（高置信度机会）")
+                print(f"   💡 这些顶级用户也在交易此市场，且方向与 AI 推荐一致")
+            else:
+                print(f"   💡 这些顶级用户也在交易此市场，但方向可能不同")
         
         print(f"\n💰 订单详情:")
         print(f"   Token ID: {opportunity['token_id']}")
