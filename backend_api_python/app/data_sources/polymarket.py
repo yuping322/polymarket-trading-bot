@@ -603,13 +603,15 @@ class PolymarketDataSource:
                     if category_filter and inferred_category != category_filter:
                         continue
                     
+                    # 提取 condition_id（用于跟单系统关联和价格获取）
+                    condition_id = market.get("conditionId") or event.get("conditionId")
+                    
                     # 获取概率和outcome数据
                     current_probability = 50.0
                     outcome_tokens = {}
                     
                     # 方法1: 从CLOB API获取实时价格（最准确）
                     try:
-                        condition_id = market.get("conditionId") or event.get("conditionId")
                         if condition_id:
                             prices = self._get_market_prices_from_clob(condition_id)
                             if prices:
@@ -769,7 +771,8 @@ class PolymarketDataSource:
                         "status": "active" if market.get("active", event.get("active", True)) else "closed",
                         "outcome_tokens": outcome_tokens,
                         "polymarket_url": polymarket_url,
-                        "slug": slug if slug else None  # 保存slug（如果不是数字）
+                        "slug": slug if slug else None,  # 保存slug（如果不是数字）
+                        "condition_id": condition_id  # 保存 condition_id（用于跟单系统）
                     }
                     
                     parsed.append(market_data)
@@ -1242,3 +1245,189 @@ class PolymarketDataSource:
         # 不再返回示例数据，返回空列表
         logger.warning("Sample data method called, but real API should be used instead")
         return []
+
+    def get_leaderboard(self, period: str = 'month', limit: int = 5) -> List[Dict]:
+        """
+        获取Polymarket排行榜（交易者排行榜）
+
+        Args:
+            period: 排行榜周期 ('day', 'week', 'month', 'all')
+            limit: 返回数量（默认5，最大100）
+
+        Returns:
+            排行榜用户列表，包含字段：
+            - rank: 排名
+            - proxyWallet (user): 用户钱包地址
+            - userName: 用户名
+            - vol (volume): 交易量
+            - pnl (profit): 利润
+            - profileImage: 头像
+        """
+        try:
+            # 使用 Data API v1 的 leaderboard 端点
+            url = f"{self.data_api}/v1/leaderboard"
+            
+            # 映射period参数（API使用大写格式）
+            period_map = {
+                'day': 'DAY',
+                'week': 'WEEK',
+                'month': 'MONTH',
+                'all': 'ALL'
+            }
+            api_period = period_map.get(period, 'MONTH')
+            
+            params = {
+                'category': 'OVERALL',
+                'timePeriod': api_period,
+                'orderBy': 'PNL',  # 按利润排序
+                'limit': min(limit, 100)  # API最大支持100
+            }
+
+            logger.info(f"Fetching leaderboard: period={api_period}, limit={limit}")
+            response = self.session.get(url, params=params, timeout=10)
+            response.raise_for_status()
+
+            users = response.json()
+            
+            # 标准化数据格式，将 proxyWallet 映射为 user（保持兼容性）
+            for user in users:
+                user['user'] = user.get('proxyWallet')
+                user['volume'] = user.get('vol')
+                user['profit'] = user.get('pnl')
+                # rank 已经在返回数据中
+            
+            logger.info(f"Got {len(users)} users from {period} leaderboard")
+
+            return users
+
+        except Exception as e:
+            logger.error(f"Failed to get leaderboard: {e}", exc_info=True)
+            return []
+
+    def get_user_activities(self, user_address: str, limit: int = 5) -> List[Dict]:
+        """
+        获取用户交易活动
+
+        Args:
+            user_address: 用户地址
+            limit: 返回数量（默认5）
+
+        Returns:
+            用户交易活动列表
+        """
+        try:
+            url = f"{self.data_api}/activity"
+            params = {
+                'user': user_address,
+                'limit': limit
+            }
+
+            logger.info(f"Fetching activities for user: {user_address[:10]}..., limit={limit}")
+            response = self.session.get(url, params=params, timeout=10)
+            response.raise_for_status()
+
+            activities = response.json()
+
+            # 返回数据是数组
+            logger.info(f"Got {len(activities)} activities for user {user_address[:10]}...")
+
+            return activities
+
+        except Exception as e:
+            logger.error(f"Failed to get user activities: {e}", exc_info=True)
+            return []
+    
+    def get_market_by_condition_id(self, condition_id: str) -> Optional[Dict]:
+        """
+        通过 condition_id 获取市场详情
+        
+        Args:
+            condition_id: 市场的 condition ID
+            
+        Returns:
+            市场详情字典，如果未找到则返回 None
+        """
+        try:
+            # 先尝试从数据库查询
+            try:
+                with get_db_connection() as db:
+                    cur = db.cursor()
+                    cur.execute("""
+                        SELECT market_id, question, category, current_probability, 
+                               volume_24h, liquidity, end_date_iso, status, outcome_tokens, slug
+                        FROM qd_polymarket_markets
+                        WHERE condition_id = %s
+                    """, (condition_id,))
+                    row = cur.fetchone()
+                    cur.close()
+                    
+                    if row:
+                        return {
+                            "market_id": str(row.get('market_id') or ''),
+                            "question": row.get('question') or '',
+                            "category": row.get('category') or 'other',
+                            "current_probability": float(row.get('current_probability') or 0),
+                            "volume_24h": float(row.get('volume_24h') or 0),
+                            "liquidity": float(row.get('liquidity') or 0),
+                            "end_date_iso": row.get('end_date_iso'),
+                            "status": row.get('status') or 'active',
+                            "outcome_tokens": row.get('outcome_tokens') if row.get('outcome_tokens') else {},
+                            "polymarket_url": self._build_polymarket_url(row.get('slug'), row.get('market_id') or ''),
+                            "slug": row.get('slug') if row.get('slug') and not str(row.get('slug', '')).isdigit() else None
+                        }
+            except Exception as db_error:
+                logger.debug(f"Database query failed for condition_id {condition_id}: {db_error}")
+            
+            # 如果数据库没有，从 API 获取
+            # 使用 Gamma API 的 events 端点搜索
+            logger.info(f"Condition ID {condition_id} not in database, fetching from API")
+            
+            url = f"{self.gamma_api}/events"
+            params = {
+                "active": "true",
+                "closed": "false",
+                "limit": 100
+            }
+            
+            response = self.session.get(url, params=params, timeout=10)
+            
+            if response.status_code == 200:
+                data = response.json()
+                events = data if isinstance(data, list) else (data.get("data", []) if isinstance(data, dict) else [])
+                
+                # 在返回的事件中查找匹配的 condition_id
+                for event in events:
+                    event_condition_id = event.get("conditionId")
+                    if event_condition_id == condition_id:
+                        parsed = self._parse_gamma_events([event])
+                        if parsed:
+                            market = parsed[0]
+                            # 保存到数据库
+                            try:
+                                self._save_markets_to_db([market])
+                            except Exception as save_error:
+                                logger.warning(f"Failed to save market to DB: {save_error}")
+                            return market
+                    
+                    # 也检查 markets 中的 condition_id
+                    markets = event.get("markets", [])
+                    for market in markets:
+                        market_condition_id = market.get("conditionId")
+                        if market_condition_id == condition_id:
+                            parsed = self._parse_gamma_events([event])
+                            if parsed:
+                                market_data = parsed[0]
+                                # 保存到数据库
+                                try:
+                                    self._save_markets_to_db([market_data])
+                                except Exception as save_error:
+                                    logger.warning(f"Failed to save market to DB: {save_error}")
+                                return market_data
+            
+            logger.debug(f"Market with condition_id {condition_id} not found in API (may be closed/settled)")
+            return None
+            
+        except Exception as e:
+            logger.error(f"Failed to get market by condition_id {condition_id}: {e}", exc_info=True)
+            return None
+
